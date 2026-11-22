@@ -6,7 +6,6 @@ from typing import Any
 
 from assistant.infra.config import vocabulary
 from assistant.infra.grounding import (
-    CODE_TYPES,
     canonical_name,
     code_type,
     find_codes,
@@ -60,6 +59,38 @@ _EXAMPLE = {
     ],
 }
 
+_MANUAL_EXAMPLE = {
+    "entities": [
+        {"type": "Model", "name": "AR-210"},
+        {"type": "Part", "name": "P-1010"},
+        {"type": "Component", "name": "компрессор"},
+        {"type": "Supplier", "name": "КомпрессорМаш"},
+    ],
+    "relations": [
+        {
+            "subject_type": "Model",
+            "subject": "AR-210",
+            "type": "HAS_PART",
+            "object_type": "Part",
+            "object": "P-1010",
+        },
+        {
+            "subject_type": "Part",
+            "subject": "P-1010",
+            "type": "IS_A",
+            "object_type": "Component",
+            "object": "компрессор",
+        },
+        {
+            "subject_type": "Part",
+            "subject": "P-1010",
+            "type": "SUPPLIED_BY",
+            "object_type": "Supplier",
+            "object": "КомпрессорМаш",
+        },
+    ],
+}
+
 
 def _system_prompt(vocabulary_map: dict[str, list[str]]) -> str:
     names = "\n".join(
@@ -72,18 +103,30 @@ def _system_prompt(vocabulary_map: dict[str, list[str]]) -> str:
         f"Типы сущностей: {', '.join(ENTITY_TYPES)}.\n"
         "Направления связей (от кого к кому):\n"
         f"{_DIRECTIONS}\n\n"
-        "Правила:\n"
+        "Правила извлечения:\n"
+        "- строка списка узлов «компрессор – деталь P-1010, поставщик «КомпрессорМаш»» в руководстве "
+        "модели AR-210 даёт сразу три связи: Model AR-210 -HAS_PART-> Part P-1010, "
+        "Part P-1010 -IS_A-> Component компрессор, Part P-1010 -SUPPLIED_BY-> Supplier КомпрессорМаш;\n"
+        "- «E-17 – нет пускового тока, отказ узла «пусковое реле»» даёт ErrorCode E-17 -INDICATES-> "
+        "Component пусковое реле;\n"
+        "- «устраняется по регламенту SP-104» даёт ErrorCode -FIXED_BY-> Procedure;\n"
+        "- «деталь снята с производства, вместо неё P-1042B» даёт Part -REPLACED_BY-> Part;\n"
+        "- «входит в линейку «Арктика»» даёт Model -BELONGS_TO-> ProductLine;\n"
+        "- «отказ узла ...» в отчёте о выезде даёт Model -FAILED-> Component.\n"
         "- коды записывай канонически: AR-210, P-1042B, E-17, SP-104;\n"
         "- названия узлов — строчными буквами, как в словаре;\n"
         "- названия линеек и поставщиков — как в словаре;\n"
         "- извлекай только факты, прямо названные в тексте, не добавляй догадок;\n"
         "- каждая сущность из relations должна быть и в entities;\n"
-        "- не добавляй сущности и связи из примера, если их нет в тексте.\n\n"
+        "- не добавляй сущности и связи из примеров, если их нет в тексте.\n\n"
         "Словарь названий:\n"
         f"{names}\n\n"
-        "Пример ответа для текста «Деталь P-1042 (пусковое реле) снята с производства. "
+        "Пример 1. Текст «Деталь P-1042 (пусковое реле) снята с производства. "
         "Вместо неё устанавливается деталь P-1042B. Поставщик P-1042B — «ХолодКомплект».»:\n"
-        f"{json.dumps(_EXAMPLE, ensure_ascii=False)}"
+        f"{json.dumps(_EXAMPLE, ensure_ascii=False)}\n\n"
+        "Пример 2. Текст «В AR-210 установлены следующие узлы. компрессор – деталь P-1010, "
+        "поставщик «КомпрессорМаш»»:\n"
+        f"{json.dumps(_MANUAL_EXAMPLE, ensure_ascii=False)}"
     )
 
 
@@ -161,14 +204,15 @@ def _canonical_entity(
     chunk_text: str,
 ) -> Entity | None:
     name = _clean_name(raw)
-    if entity_type in CODE_TYPES:
-        code = normalize_code(name)
-        if code is None:
-            found = find_codes(name)
-            code = found[0] if len(found) == 1 else None
-        if code is None or code_type(code) != entity_type or code not in chunk_codes:
+    code = normalize_code(name)
+    if code is None:
+        found = find_codes(name)
+        code = found[0] if len(found) == 1 else None
+    if code is not None:
+        # Тип кода однозначен: доверяем виду кода, а не типу, который назвала модель.
+        if code not in chunk_codes:
             return None
-        return Entity(entity_type, code)
+        return Entity(code_type(code), code)
     canonical = canonical_name(entity_type, name, vocabulary_map)
     if canonical is None or canonical.lower() not in chunk_text:
         return None
@@ -205,10 +249,18 @@ def _build_result(
         if subject is None or obj is None:
             dropped += 1
             continue
+        relation_type = item["type"]
+        signature = RELATION_SIGNATURES[relation_type]
+        if (subject.type, obj.type) != signature:
+            if (obj.type, subject.type) == signature:
+                subject, obj = obj, subject
+            else:
+                dropped += 1
+                continue
         entities[subject.node_id] = subject
         entities[obj.node_id] = obj
-        relation = Relation(subject, item["type"], obj)
-        relations[(subject.node_id, item["type"], obj.node_id)] = relation
+        relation = Relation(subject, relation_type, obj)
+        relations[(subject.node_id, relation_type, obj.node_id)] = relation
 
     return ExtractionResult(
         chunk_id=chunk.chunk_id,

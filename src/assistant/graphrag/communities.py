@@ -48,9 +48,10 @@ def _community_stats(community: Community, graph: nx.DiGraph) -> str:
         for source, target, data in graph.edges(data=True)
         if source in node_set and target in node_set
     ]
+    ranked = sorted(edges, key=lambda item: int(item[2].get("weight", 1)), reverse=True)
     edge_lines = [
         f"{_label(graph, source)} -{data.get('type')}({data.get('weight', 1)})-> {_label(graph, target)}"
-        for source, target, data in edges
+        for source, target, data in ranked[:160]
     ]
 
     failures = [
