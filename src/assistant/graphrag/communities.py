@@ -70,10 +70,17 @@ def _community_stats(community: Community, graph: nx.DiGraph) -> str:
         for source, target, data in graph.edges(data=True)
         if data.get("type") == "BELONGS_TO" and source.startswith("Model:") and target.startswith("ProductLine:")
     }
+    community_lines = {model_to_line[node] for node in nodes if node in model_to_line}
     line_component: dict[str, dict[str, int]] = defaultdict(lambda: defaultdict(int))
     line_model: dict[str, dict[str, int]] = defaultdict(lambda: defaultdict(int))
-    for source, target, weight in failures:
-        line = model_to_line.get(source, "без линейки")
+    for source, target, weight in (
+        (source, target, int(data.get("weight", 1)))
+        for source, target, data in graph.edges(data=True)
+        if data.get("type") == "FAILED"
+    ):
+        line = model_to_line.get(source)
+        if line not in community_lines:
+            continue
         line_component[line][_label(graph, target)] += weight
         line_model[line][_label(graph, source)] += weight
 
@@ -89,21 +96,23 @@ def _community_stats(community: Community, graph: nx.DiGraph) -> str:
             f"{line}: отказы моделей — " + ", ".join(f"{name}: {count}" for name, count in models[:6])
         )
 
-    replacements = [
-        (_label(graph, source), _label(graph, target))
-        for source, target, data in edges
-        if data.get("type") == "REPLACED_BY"
-    ]
-    replaced_parts = {source for source, _ in replacements}
     models_by_part: dict[str, list[str]] = defaultdict(list)
     for source, target, data in graph.edges(data=True):
-        if data.get("type") == "HAS_PART" and target in replaced_parts:
-            models_by_part[target].append(_label(graph, source))
+        if data.get("type") == "HAS_PART" and source.startswith("Model:"):
+            models_by_part[target].append(source)
     replacement_lines = []
-    for old, new in replacements:
-        models = ", ".join(sorted(set(models_by_part[old])))
-        suffix = f" (стоит в: {models})" if models else ""
-        replacement_lines.append(f"{old} -> {new}{suffix}")
+    for source, target, data in graph.edges(data=True):
+        if data.get("type") != "REPLACED_BY":
+            continue
+        installed = [
+            model
+            for model in models_by_part.get(source, [])
+            if model_to_line.get(model) in community_lines
+        ]
+        if not installed:
+            continue
+        models = ", ".join(sorted({_label(graph, model) for model in installed}))
+        replacement_lines.append(f"{_label(graph, source)} -> {_label(graph, target)} (стоит в: {models})")
 
     blocks = [
         "Узлы сообщества:\n" + ("\n".join(node_lines) or "нет"),
@@ -127,8 +136,9 @@ def summarize_community(community: Community, graph: nx.DiGraph, llm: LLMClient)
             "content": (
                 "Ты пишешь краткую сводку сообщества графа знаний сервисной службы «ПолярТех». "
                 "Используй только переданные факты и числа, ничего не выдумывай. "
-                "Обязательно назови линейки, модели, самые частые отказы узлов и снятые с производства детали, "
-                "если они есть. Ответ — не длиннее 150 слов, на русском языке."
+                "Обязательно назови линейки, модели, для каждой линейки — самый частый отказ узла, "
+                "число отказов каждой модели и снятые с производства детали, если они есть. "
+                "Ответ — не длиннее 150 слов, на русском языке."
             ),
         },
         {"role": "user", "content": f"Факты сообщества:\n\n{stats}\n\nНапиши сводку."},

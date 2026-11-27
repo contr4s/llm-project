@@ -130,6 +130,137 @@ def _system_prompt(vocabulary_map: dict[str, list[str]]) -> str:
     )
 
 
+_MANUAL_MARKERS = ("## Состав узлов", "установлены следующие узлы")
+
+_MANUAL_PARTS_SCHEMA = {
+    "type": "object",
+    "properties": {
+        "model": {"type": "string"},
+        "line": {"type": "string"},
+        "parts": {
+            "type": "array",
+            "items": {
+                "type": "object",
+                "properties": {
+                    "component": {"type": "string"},
+                    "part": {"type": "string"},
+                    "supplier": {"type": "string"},
+                },
+                "required": ["component", "part", "supplier"],
+                "additionalProperties": False,
+            },
+        },
+    },
+    "required": ["model", "line", "parts"],
+    "additionalProperties": False,
+}
+
+_MANUAL_PARTS_SYSTEM = (
+    "Ты разбираешь раздел «Состав узлов» руководства по эксплуатации. "
+    "Верни JSON-объект: model — код модели оборудования, line — название линейки из фразы "
+    "«входит в линейку «...»», parts — массив объектов по каждой строке списка узлов, "
+    "где component — название узла, part — номер детали, supplier — поставщик. "
+    "Не пропускай ни одной строки списка. Не добавляй ничего, чего нет в тексте."
+)
+
+
+def _load_json_object(raw: str) -> dict[str, Any] | None:
+    text = raw.strip()
+    if text.startswith("```"):
+        text = re.sub(r"^```(?:json)?\s*", "", text)
+        text = re.sub(r"\s*```$", "", text)
+    try:
+        data = json.loads(text)
+    except (json.JSONDecodeError, TypeError):
+        return None
+    return data if isinstance(data, dict) else None
+
+
+def _manual_structure(
+    chunk: Chunk, llm: LLMClient, vocabulary_map: dict[str, list[str]]
+) -> list[Relation]:
+    """Второй узкий проход по разделу «Состав узлов».
+
+    Общий вызов иногда теряет часть пунктов списка или фразу о линейке. Здесь модель получает
+    только этот раздел и возвращает компактную таблицу «узел, деталь, поставщик», а связи
+    строит код. Проход необязательный: любая ошибка означает, что остаётся результат общего вызова.
+    """
+    if not all(marker in chunk.text for marker in _MANUAL_MARKERS):
+        return []
+    try:
+        response = llm.chat(
+            [
+                {"role": "system", "content": _MANUAL_PARTS_SYSTEM},
+                {"role": "user", "content": chunk.text},
+            ],
+            json_schema=_MANUAL_PARTS_SCHEMA,
+            max_tokens=900,
+        )
+        data = _load_json_object(response.content)
+    except Exception:  # noqa: BLE001 - дополнительный проход не должен ломать извлечение
+        return []
+    if data is None:
+        return []
+
+    chunk_codes = set(find_codes(chunk.text))
+    chunk_text = chunk.text.lower()
+
+    def entity(entity_type: str, raw: object) -> Entity | None:
+        if not isinstance(raw, str):
+            return None
+        return _canonical_entity(entity_type, raw, vocabulary_map, chunk_codes, chunk_text)
+
+    model = entity("Model", data.get("model"))
+    if model is None:
+        return []
+
+    relations: dict[tuple[str, str, str], Relation] = {}
+
+    def add(relation: Relation) -> None:
+        relations[(relation.subject.node_id, relation.type, relation.object.node_id)] = relation
+
+    product_line = entity("ProductLine", data.get("line"))
+    if product_line is not None:
+        add(Relation(model, "BELONGS_TO", product_line))
+
+    parts = data.get("parts")
+    if not isinstance(parts, list):
+        return list(relations.values())
+    for item in parts:
+        if not isinstance(item, dict):
+            continue
+        component = entity("Component", item.get("component"))
+        part = entity("Part", item.get("part"))
+        supplier = entity("Supplier", item.get("supplier"))
+        if component is None or part is None or supplier is None:
+            continue
+        add(Relation(model, "HAS_PART", part))
+        add(Relation(part, "IS_A", component))
+        add(Relation(part, "SUPPLIED_BY", supplier))
+    return list(relations.values())
+
+
+def _merge(result: ExtractionResult, extra: list[Relation]) -> ExtractionResult:
+    if not extra:
+        return result
+    entities = {entity.node_id: entity for entity in result.entities}
+    relations = {
+        (relation.subject.node_id, relation.type, relation.object.node_id): relation
+        for relation in result.relations
+    }
+    for relation in extra:
+        entities[relation.subject.node_id] = relation.subject
+        entities[relation.object.node_id] = relation.object
+        relations[(relation.subject.node_id, relation.type, relation.object.node_id)] = relation
+    return ExtractionResult(
+        chunk_id=result.chunk_id,
+        doc_id=result.doc_id,
+        entities=list(entities.values()),
+        relations=list(relations.values()),
+        dropped=result.dropped,
+    )
+
+
 def _parse_payload(raw: str) -> tuple[list[dict[str, Any]], list[dict[str, Any]]] | None:
     text = raw.strip()
     if text.startswith("```"):
@@ -289,7 +420,8 @@ def extract_chunk(chunk: Chunk, llm: LLMClient) -> ExtractionResult:
         response = llm.chat(messages, json_schema=EXTRACTION_SCHEMA, max_tokens=2048)
         payload = _parse_payload(response.content)
         if payload is not None:
-            return _build_result(chunk, payload, vocabulary_map)
+            result = _build_result(chunk, payload, vocabulary_map)
+            return _merge(result, _manual_structure(chunk, llm, vocabulary_map))
         if attempt == 0:
             messages = [
                 *messages,
@@ -302,4 +434,5 @@ def extract_chunk(chunk: Chunk, llm: LLMClient) -> ExtractionResult:
                     ),
                 },
             ]
-    return ExtractionResult(chunk_id=chunk.chunk_id, doc_id=chunk.doc_id)
+    empty = ExtractionResult(chunk_id=chunk.chunk_id, doc_id=chunk.doc_id)
+    return _merge(empty, _manual_structure(chunk, llm, vocabulary_map))

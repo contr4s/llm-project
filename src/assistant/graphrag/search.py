@@ -12,27 +12,48 @@ from assistant.infra.schemas import MAP_SCHEMA, Answer, KnowledgeBase
 
 LOCAL_SYSTEM = (
     "Ты ассистент сервисной службы компании «ПолярТех». Отвечай только по фактам из списка ниже. "
+    "Коды устроены так: P-… — детали, E-… — коды ошибок, SP-… — регламенты (Procedure), "
+    "AR-…, BZ-…, GS-… — модели. Связь ErrorCode -FIXED_BY-> Procedure означает, что ошибку "
+    "устраняют по этому регламенту. "
     "Коды моделей, деталей, ошибок и регламентов пиши точно как в фактах. "
-    "Если в фактах есть цепочка REPLACED_BY, назови последнюю деталь цепочки. "
-    "Не добавляй факты, которых нет в списке. Если ответа в фактах нет, напиши: «в базе знаний не найдено»."
+    "Цепочку REPLACED_BY проходи до конца: последняя деталь — та, у которой нет исходящей "
+    "связи REPLACED_BY, даже если шагов замены больше одного. "
+    "Если спрашивают цену или остаток на складе, назови номер подходящей детали из фактов: "
+    "цены и остатки хранятся не в графе знаний, а в ERP. "
+    "Не добавляй факты, которых нет в списке. Если ответа в фактах нет, напиши ровно: "
+    "«в базе знаний не найдено». Если ответ найден, не пиши эту фразу."
 )
 
 GLOBAL_MAP_SYSTEM = (
     "Ты отвечаешь на вопрос по одной сводке сообщества графа знаний. "
     "Используй только эту сводку. Верни JSON-объект с полями answer и score. "
-    "answer — краткий ответ на вопрос или пустая строка. "
+    "answer — краткий ответ на вопрос или пустая строка; если в сводке есть коды деталей "
+    "и моделей, обязательно приведи их в answer. "
     "score — целое число от 0 до 10: насколько сводка полезна для ответа. "
-    "Если в сводке нет ответа, поставь score 0."
+    "Если в сводке нет прямого ответа, верни пустой answer и score 0. "
+    "Не используй знания вне сводки и не делай выводов, которых в ней нет."
 )
 
 GLOBAL_REDUCE_SYSTEM = (
     "Ты ассистент сервисной службы компании «ПолярТех». Ниже частичные ответы по сводкам сообществ "
     "с оценками полезности. Объедини их в один короткий ответ на вопрос. "
+    "Предпочитай ответы с большей оценкой. Если вопрос ограничен линейкой или моделью, "
+    "отбрось частичные ответы о других линейках и моделях. "
     "Не выдумывай факты и числа, используй только частичные ответы. "
     "Если ответа нет, напиши: «в базе знаний не найдено»."
 )
 
 REFUSAL = "В базе знаний не найдено."
+
+
+def _looks_like_refusal(text: str) -> bool:
+    """Отказ — короткий ответ, который заканчивается фразой об отсутствии данных.
+
+    Модель иногда дописывает «не найдено» в конец длинного правильного ответа, поэтому одного
+    вхождения подстроки недостаточно.
+    """
+    lowered = text.strip().lower().strip(" .!*")
+    return lowered.endswith("не найдено") and len(lowered) <= 120
 
 
 def _refusal(facts: list[str] | None = None) -> Answer:
@@ -189,6 +210,31 @@ def _numbered_facts(facts: list[str], limit: int = 8000) -> str:
     return "\n".join(lines)
 
 
+def _replacement_chains(edges: list[tuple[str, str, dict]]) -> list[list[str]]:
+    """Цепочки REPLACED_BY в порядке замены, чтобы модель не путала промежуточную деталь с последней."""
+    successors = {
+        source: target for source, target, data in edges if data.get("type") == "REPLACED_BY"
+    }
+    if not successors:
+        return []
+    targets = set(successors.values())
+    chains: list[list[str]] = []
+    used: set[str] = set()
+    for start in successors:
+        if start in targets or start in used:
+            continue
+        chain = [start]
+        used.add(start)
+        current = start
+        while current in successors and successors[current] not in chain:
+            current = successors[current]
+            chain.append(current)
+            used.add(current)
+        if len(chain) > 1:
+            chains.append(chain)
+    return chains
+
+
 def local_search(question: str, kb: KnowledgeBase, llm: LLMClient) -> Answer:
     """Отвечает на вопрос о конкретных сущностях по фактам из графа.
 
@@ -217,7 +263,12 @@ def local_search(question: str, kb: KnowledgeBase, llm: LLMClient) -> Answer:
     if not facts:
         return _refusal()
 
-    prompt = f"Факты:\n{_numbered_facts(facts)}\n\nВопрос: {question}"
+    chains = [[_label(graph, node) for node in chain] for chain in _replacement_chains(edges)]
+    hint = ""
+    if chains:
+        rendered = "; ".join(" -> ".join(chain) for chain in chains)
+        hint = f"\n\nЦепочки замен (актуальна последняя деталь): {rendered}"
+    prompt = f"Факты:\n{_numbered_facts(facts)}{hint}\n\nВопрос: {question}"
     response = llm.chat(
         [{"role": "system", "content": LOCAL_SYSTEM}, {"role": "user", "content": prompt}],
         max_tokens=512,
@@ -225,7 +276,7 @@ def local_search(question: str, kb: KnowledgeBase, llm: LLMClient) -> Answer:
     text = response.content.strip()
     if not text:
         return _refusal(facts)
-    return Answer(text, sources=sources, facts=facts, refused="не найдено" in text.lower())
+    return Answer(text, sources=sources, facts=facts, refused=_looks_like_refusal(text))
 
 
 def _parse_partial(raw: str) -> tuple[str, int] | None:
@@ -263,14 +314,37 @@ def _community_sources(graph: nx.DiGraph, communities: list) -> list[str]:
     return sources
 
 
+def _line_names(question: str, kb: KnowledgeBase) -> set[str] | None:
+    """Названия линеек, упомянутых в вопросе, или None, если линейка не названа."""
+    lines = {name for kind, name in find_names(question, kb.vocabulary) if kind == "ProductLine"}
+    return lines or None
+
+
+def _community_in_lines(community, lines: set[str], graph) -> bool:
+    model_line = {
+        source: target.split(":", 1)[-1]
+        for source, target, data in graph.edges(data=True)
+        if data.get("type") == "BELONGS_TO"
+        and source.startswith("Model:")
+        and target.startswith("ProductLine:")
+    }
+    return any(model_line.get(node) in lines for node in community.nodes)
+
+
 def global_search(question: str, kb: KnowledgeBase, llm: LLMClient) -> Answer:
     """Отвечает на обзорный вопрос по сводкам сообществ в два шага.
 
     Шаг map: для каждой сводки модель даёт частичный ответ и оценку полезности от 0 до 10.
     Шаг reduce: частичные ответы с оценкой выше 0 объединяются в итоговый ответ.
     Если таких ответов нет, возвращается `Answer(..., refused=True)`.
+    Если в вопросе названа линейка, в reduce попадают только ответы сообществ с её моделями.
     """
+    for code in find_codes(question):
+        if f"{code_type(code)}:{code}" not in kb.graph:
+            return _refusal()
+
     useful: list[tuple[int, str, object]] = []
+    lines_asked = _line_names(question, kb)
     for community in kb.communities:
         summary = community.summary.strip()
         if not summary:
@@ -286,11 +360,14 @@ def global_search(question: str, kb: KnowledgeBase, llm: LLMClient) -> Answer:
             continue
         answer, score = partial
         if score > 0 and answer:
+            if lines_asked is not None and not _community_in_lines(community, lines_asked, kb.graph):
+                continue
             useful.append((score, answer, community))
 
     if not useful:
         return _refusal()
 
+    useful.sort(key=lambda item: item[0], reverse=True)
     lines = [f"{number}. (оценка {score}) {answer}" for number, (score, answer, _) in enumerate(useful, start=1)]
     prompt = f"Вопрос: {question}\n\nЧастичные ответы:\n" + "\n".join(lines)
     response = llm.chat(
@@ -301,4 +378,4 @@ def global_search(question: str, kb: KnowledgeBase, llm: LLMClient) -> Answer:
     if not text:
         return _refusal()
     sources = _community_sources(kb.graph, [community for _, _, community in useful])
-    return Answer(text, sources=sources, refused="не найдено" in text.lower())
+    return Answer(text, sources=sources, refused=_looks_like_refusal(text))
